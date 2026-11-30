@@ -227,11 +227,34 @@ pub fn number_of(country: &geo_core::Country) -> Option<String> {
 #[cfg(target_os = "linux")]
 const APP_ID: &str = "com.paul_mesnilgrente.GeoLearner";
 
+/// Synchronisation verticale, coupée sous Wayland.
+///
+/// Avec la vsync, le pilote Vulkan soumet chaque image derrière une barrière `wp_fifo_v1`.
+/// Fenêtre en arrière-plan, GNOME (Mutter 50, pilote NVIDIA 595) ne lève plus ces barrières
+/// que toutes les cinq minutes environ : la dernière image et son rappel `wl_surface.frame`
+/// restent en attente, et winit, qui attend ce rappel avant de redessiner, fige l'affichage
+/// alors que les clics sont bien traités. Sous Wayland, ce sont déjà ces rappels qui
+/// cadencent le rendu : la vsync n'apporte rien. `ICED_PRESENT_MODE` garde la priorité.
+fn vsync() -> bool {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WAYLAND_DISPLAY").is_some()
+        || std::env::var_os("WAYLAND_SOCKET").is_some()
+    {
+        return false;
+    }
+    true
+}
+
 fn main() -> iced::Result {
     let size = iced::Size::new(1360.0, 860.0);
     #[cfg(debug_assertions)]
     let size = dev::window_size().unwrap_or(size);
     iced::application(app::App::new, app::App::update, app::App::view)
+        // En premier : `settings` remplace tous les réglages (polices comprises).
+        .settings(iced::Settings {
+            vsync: vsync(),
+            ..Default::default()
+        })
         .title(app::App::title)
         .theme(app::App::theme)
         .subscription(app::App::subscription)
