@@ -223,6 +223,10 @@ struct Voice {
     /// Pays déjà entendus dans la phrase en cours.
     sentence: Vec<usize>,
     level: f32,
+    /// `Stop` envoyé, l'écoute en cours n'est pas encore terminée.
+    stopping: bool,
+    /// Le micro se rallume dès la fin de l'écoute en cours (partie lancée pendant l'arrêt).
+    resume: bool,
 }
 
 impl Voice {
@@ -416,6 +420,8 @@ impl App {
                 partial: String::new(),
                 sentence: Vec::new(),
                 level: 0.0,
+                stopping: false,
+                resume: false,
             },
             #[cfg(debug_assertions)]
             dev_ticks: 0,
@@ -971,6 +977,7 @@ impl App {
                 game.quiz = game.quiz.with_second_chance(self.settings.second_chance);
                 game.click_first = game.quiz.mode() == Mode::Free && self.settings.click_first;
                 self.game = Some(game);
+                self.resume_mic();
                 return operation::focus(ANSWER_INPUT);
             }
             Message::BackToMenu => {
@@ -1418,11 +1425,23 @@ impl App {
             voice::Event::State(state) => {
                 if let voice::State::Error(e) = &state {
                     eprintln!("{e}");
+                    // Sinon la même erreur reviendrait au début de chaque partie ; un
+                    // téléchargement impossible n'est pas une erreur du micro.
+                    if !matches!(self.voice.state, voice::State::Downloading(..)) {
+                        self.settings.set_mic(false);
+                    }
                 }
                 if state == voice::State::Idle {
                     self.voice.refresh_installed(self.lang);
                 }
+                let ended = matches!(state, voice::State::Idle | voice::State::Error(_));
                 self.voice.state = state;
+                if ended {
+                    self.voice.stopping = false;
+                    if std::mem::take(&mut self.voice.resume) {
+                        self.resume_mic();
+                    }
+                }
             }
             voice::Event::Speaking(speaking) => self.voice.speaking = speaking,
             voice::Event::Partial(text) => self.voice.partial = text,
@@ -1498,9 +1517,12 @@ impl App {
         self.check_finished();
     }
 
+    /// Allume ou coupe le micro ; le choix vaut pour les parties suivantes.
     fn toggle_mic(&mut self) {
+        self.voice.resume = false;
         if self.voice.active() {
             self.send_voice(voice::Command::Stop);
+            self.settings.set_mic(false);
         } else if matches!(self.voice.state, voice::State::Downloading(..)) {
         } else if !self.voice.installed {
             self.send_voice(voice::Command::Download(self.lang));
@@ -1509,10 +1531,33 @@ impl App {
         {
             let atlas = game.atlas;
             self.send_voice(voice::Command::Start(atlas, self.lang));
+            self.settings.set_mic(true);
+        }
+    }
+
+    /// Début de partie : rallume le micro si l'utilisateur l'avait laissé allumé. Localiser
+    /// se joue en cliquant sur la carte : le micro y reste coupé.
+    fn resume_mic(&mut self) {
+        let Some(game) = &self.game else { return };
+        if !self.settings.mic
+            || !self.voice.installed
+            || !voice_allowed(game)
+            || game.quiz.mode() == Mode::Locate
+        {
+            return;
+        }
+        let atlas = game.atlas;
+        if self.voice.stopping {
+            self.voice.resume = true;
+        } else if !self.voice.active() {
+            self.send_voice(voice::Command::Start(atlas, self.lang));
         }
     }
 
     fn send_voice(&mut self, command: voice::Command) {
+        if matches!(command, voice::Command::Stop) && self.voice.active() {
+            self.voice.stopping = true;
+        }
         if let Some(sender) = &mut self.voice.commands {
             let _ = sender.try_send(command);
         }
@@ -4165,6 +4210,162 @@ mod tests {
         );
         // L'étape conseillée se calcule sur les lieux de la combinaison.
         assert_ne!(app.recommended_step(), Step::Discover);
+    }
+
+    /// Application prête à écouter, sur le monde entier en « Tout citer », avec des réglages
+    /// non enregistrés ; le récepteur reçoit les commandes envoyées au micro.
+    fn voice_app() -> (App, iced::futures::channel::mpsc::Receiver<voice::Command>) {
+        let (mut app, _) = App::new();
+        app.settings = Settings::default();
+        let (tx, rx) = iced::futures::channel::mpsc::channel(16);
+        app.voice.commands = Some(tx);
+        app.voice.installed = true;
+        app.voice.state = voice::State::Idle;
+        app.atlas = 0;
+        app.zone = ATLASES[0].zone(&[0]);
+        app.mode = Mode::Free;
+        (app, rx)
+    }
+
+    /// Commandes envoyées au micro depuis le dernier appel.
+    fn sent(rx: &mut iced::futures::channel::mpsc::Receiver<voice::Command>) -> Vec<String> {
+        let mut commands = Vec::new();
+        while let Ok(command) = rx.try_recv() {
+            commands.push(format!("{command:?}"));
+        }
+        commands
+    }
+
+    /// Une partie finie micro allumé : la suivante le rallume.
+    #[test]
+    fn mic_comes_back_on_next_game() {
+        let (mut app, mut rx) = voice_app();
+        let _ = app.update(Message::Start);
+        assert!(sent(&mut rx).is_empty(), "micro jamais allumé");
+
+        app.toggle_mic();
+        assert!(sent(&mut rx)[0].starts_with("Start"));
+        assert!(app.settings.mic);
+        app.voice.state = voice::State::Listening;
+
+        // La fin de partie coupe le micro sans changer le choix.
+        let _ = app.update(Message::BackToMenu);
+        assert_eq!(sent(&mut rx), ["Stop"]);
+        app.on_voice(voice::Event::State(voice::State::Idle));
+        assert!(app.settings.mic);
+
+        let _ = app.update(Message::Start);
+        let commands = sent(&mut rx);
+        assert_eq!(commands.len(), 1);
+        assert!(commands[0].starts_with("Start"));
+    }
+
+    /// Coupé à la main, le micro reste coupé aux parties suivantes.
+    #[test]
+    fn mic_turned_off_stays_off() {
+        let (mut app, mut rx) = voice_app();
+        app.settings.mic = true;
+        let _ = app.update(Message::Start);
+        assert!(sent(&mut rx)[0].starts_with("Start"));
+        app.voice.state = voice::State::Listening;
+
+        app.toggle_mic();
+        assert_eq!(sent(&mut rx), ["Stop"]);
+        assert!(!app.settings.mic);
+        app.on_voice(voice::Event::State(voice::State::Idle));
+
+        let _ = app.update(Message::BackToMenu);
+        let _ = app.update(Message::Start);
+        assert!(!sent(&mut rx).iter().any(|c| c.starts_with("Start")));
+    }
+
+    /// Un mode sans voix n'allume pas le micro et garde le choix pour la suite.
+    #[test]
+    fn mic_skips_games_without_voice() {
+        let (mut app, mut rx) = voice_app();
+        app.settings.mic = true;
+        app.mode = Mode::Choose;
+        let _ = app.update(Message::Start);
+        assert!(sent(&mut rx).is_empty());
+        assert!(app.settings.mic);
+    }
+
+    /// Sans modèle installé, le début d'une partie ne lance pas de téléchargement.
+    #[test]
+    fn mic_never_downloads_on_start() {
+        let (mut app, mut rx) = voice_app();
+        app.settings.mic = true;
+        app.voice.installed = false;
+        let _ = app.update(Message::Start);
+        assert!(sent(&mut rx).is_empty());
+    }
+
+    /// Une erreur du micro fait oublier le choix : pas la même erreur à chaque partie.
+    #[test]
+    fn mic_error_forgets_choice() {
+        let (mut app, _rx) = voice_app();
+        app.settings.mic = true;
+        app.on_voice(voice::Event::State(voice::State::Error(
+            "Aucun micro".into(),
+        )));
+        assert!(!app.settings.mic);
+    }
+
+    /// Partie relancée avant la fin de l'arrêt du micro : il se rallume une fois l'ancienne
+    /// écoute terminée.
+    #[test]
+    fn mic_waits_for_previous_session() {
+        let (mut app, mut rx) = voice_app();
+        app.settings.mic = true;
+        let _ = app.update(Message::Start);
+        assert!(sent(&mut rx)[0].starts_with("Start"));
+        app.voice.state = voice::State::Loading;
+
+        let _ = app.update(Message::BackToMenu);
+        let _ = app.update(Message::Start);
+        assert_eq!(sent(&mut rx), ["Stop"], "l'ancienne écoute n'est pas finie");
+
+        app.on_voice(voice::Event::State(voice::State::Idle));
+        let commands = sent(&mut rx);
+        assert_eq!(commands.len(), 1);
+        assert!(commands[0].starts_with("Start"));
+    }
+
+    /// Coupé à la main pendant l'arrêt : pas de reprise à la fin de l'ancienne écoute.
+    #[test]
+    fn mic_turned_off_cancels_resume() {
+        let (mut app, mut rx) = voice_app();
+        app.settings.mic = true;
+        let _ = app.update(Message::Start);
+        app.voice.state = voice::State::Listening;
+        let _ = app.update(Message::BackToMenu);
+        let _ = app.update(Message::Start);
+        app.toggle_mic();
+        let _ = sent(&mut rx);
+        app.on_voice(voice::Event::State(voice::State::Idle));
+        assert!(sent(&mut rx).is_empty());
+        assert!(!app.settings.mic);
+    }
+
+    /// Un téléchargement impossible n'est pas une erreur du micro : le choix reste.
+    #[test]
+    fn download_error_keeps_choice() {
+        let (mut app, _rx) = voice_app();
+        app.settings.mic = true;
+        app.voice.state = voice::State::Downloading(0.5);
+        app.on_voice(voice::Event::State(voice::State::Error("Réseau".into())));
+        assert!(app.settings.mic);
+    }
+
+    /// Localiser se joue en cliquant sur la carte : le micro ne s'y rallume pas.
+    #[test]
+    fn mic_stays_off_in_locate() {
+        let (mut app, mut rx) = voice_app();
+        app.settings.mic = true;
+        app.mode = Mode::Locate;
+        let _ = app.update(Message::Start);
+        assert!(sent(&mut rx).is_empty());
+        assert!(app.settings.mic);
     }
 
     /// Durée de construction de l'aperçu (refait à chaque changement de zone).

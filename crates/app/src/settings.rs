@@ -39,6 +39,9 @@ pub struct Settings {
     /// Mode « Tout citer » : on clique d'abord sur un lieu, puis on le nomme.
     #[serde(default)]
     pub click_first: bool,
+    /// Micro laissé allumé par l'utilisateur : il se rallume au début des parties suivantes.
+    #[serde(default)]
+    pub mic: bool,
     /// Durées choisies par l'utilisateur (secondes), par atlas, mode et zone
     /// (`"monde/Free/europe"`).
     #[serde(default)]
@@ -62,6 +65,7 @@ impl Default for Settings {
             by_continent: false,
             second_chance: true,
             click_first: false,
+            mic: false,
             durations: BTreeMap::new(),
             labels: BTreeMap::new(),
             path: None,
@@ -169,6 +173,14 @@ impl Settings {
         self.save();
     }
 
+    /// Retient le dernier geste de l'utilisateur sur le micro.
+    pub fn set_mic(&mut self, on: bool) {
+        if self.mic != on {
+            self.mic = on;
+            self.save();
+        }
+    }
+
     /// Allonge (`up`) ou raccourcit la durée d'un pas.
     pub fn step_duration(
         &mut self,
@@ -211,6 +223,14 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn mic_defaults_to_off() {
+        assert!(!Settings::default().mic);
+        // Réglages enregistrés avant l'option : micro coupé.
+        let old: Settings = serde_json::from_str(r#"{"timer":true}"#).unwrap();
+        assert!(!old.mic);
+    }
 
     #[test]
     fn defaults_scale_with_the_number_of_countries() {
