@@ -30,7 +30,7 @@ impl App {
     pub(super) fn progress_section(&self) -> Element<'_, Message> {
         let world = self.world();
         let id = &world.info.id;
-        let zone = &world.regions[self.region];
+        let zone = &self.zone;
         let words = Words::of(&world.info, self.lang);
         let runs = self.progress.runs(id, self.mode, &zone.id);
 
@@ -126,7 +126,7 @@ impl App {
     ) -> Element<'a, Message> {
         let world = self.world();
         let words = Words::of(&world.info, self.lang);
-        let zone = &world.regions[self.region];
+        let zone = &self.zone;
         let mut body = column![
             row![
                 text(tr!(self.lang, "Parties", "Games"))
@@ -341,7 +341,7 @@ impl App {
     /// Lieux les plus souvent ratés dans la série choisie.
     pub(super) fn series_missed_card(&self) -> Element<'_, Message> {
         let world = self.world();
-        let zone = &world.regions[self.region];
+        let zone = &self.zone;
         // Maîtrise dans ce mode, toutes zones confondues, restreinte aux lieux de la zone.
         let mastery = self.progress.mastery(&world.info.id, self.mode);
         let levels: Vec<Option<&Mastery>> = zone

@@ -1,7 +1,7 @@
 //! Galerie des drapeaux d'une zone, chacun avec le nom de son pays, par sous-région : pour les
 //! apprendre avant de se tester. Un clic sur un drapeau l'affiche en grand.
 
-use geo_core::{RegionKind, World};
+use geo_core::{RegionKind, World, Zone};
 use iced::widget::{
     Column, Row, button, column, container, row, scrollable, stack, text, text_input,
 };
@@ -24,18 +24,18 @@ const GRID_WIDTH: f32 = 7.0 * (FLAG_W + 28.0) + 6.0 * 12.0 + 2.0 * 28.0;
 pub struct Gallery {
     lang: Lang,
     world: &'static World,
-    region: usize,
+    zone: Zone,
     query: String,
     /// Pays dont le drapeau est montré en grand.
     pub big: Option<usize>,
 }
 
 impl Gallery {
-    pub fn new(atlas: usize, region: usize, lang: Lang) -> Self {
+    pub fn new(atlas: usize, zone: Zone, lang: Lang) -> Self {
         Self {
             lang,
             world: &ATLASES[atlas],
-            region,
+            zone,
             query: String::new(),
             big: None,
         }
@@ -62,20 +62,23 @@ impl Gallery {
 
     /// Pays de la zone qui correspondent à la recherche (nom français ou anglais), par groupe.
     fn groups(&self) -> Vec<(usize, Vec<usize>)> {
-        let zone = &self.world.regions[self.region];
+        let zone = &self.zone;
         let query = geo_core::normalize(&self.query);
-        let single = matches!(zone.kind, RegionKind::Sub | RegionKind::Group);
+        let single = zone.single().filter(|&r| {
+            matches!(
+                self.world.regions[r].kind,
+                RegionKind::Sub | RegionKind::Group
+            )
+        });
         let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
         for &c in &zone.members {
             let country = &self.world.countries[c];
             if !query.is_empty() && !country.answers.iter().any(|a| a.contains(&query)) {
                 continue;
             }
-            let g = if single {
-                self.region
-            } else {
-                self.group_of(c)
-            };
+            let g = single
+                .or_else(|| self.world.part_of(zone, c))
+                .unwrap_or_else(|| self.group_of(c));
             match groups.iter_mut().find(|(id, _)| *id == g) {
                 Some((_, list)) => list.push(c),
                 None => groups.push((g, vec![c])),
@@ -120,7 +123,7 @@ impl Gallery {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        let zone = &self.world.regions[self.region];
+        let zone = &self.zone;
         let info = &self.world.info;
         let top = container(
             row![
@@ -209,7 +212,10 @@ impl Gallery {
                 .color(style::MUTED),
             );
         }
-        let titled = groups.len() > 1 || groups.first().is_some_and(|(g, _)| *g != self.region);
+        let titled = groups.len() > 1
+            || groups
+                .first()
+                .is_some_and(|(g, _)| self.zone.single() != Some(*g));
         for (g, list) in groups {
             let tiles = Row::with_children(list.into_iter().filter_map(|c| self.tile(c)))
                 .spacing(12)

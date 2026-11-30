@@ -9,7 +9,7 @@ mod progression;
 
 use std::time::{Duration, Instant};
 
-use geo_core::{Info, Mark, Matcher, Mode, Outcome, Quiz, RegionKind, World};
+use geo_core::{Info, Mark, Matcher, Mode, Outcome, Quiz, RegionKind, World, Zone};
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::canvas::Cache;
 use iced::widget::{
@@ -101,7 +101,8 @@ pub enum Message {
     /// Ouvre la page d'un quiz (index dans `ATLASES`).
     OpenQuiz(usize),
     /// Ouvre la page d'un quiz réglée sur un mode et une zone (dernières parties).
-    OpenSeries(usize, Mode, usize),
+    /// La zone est donnée par ses zones d'atlas (plusieurs pour une combinaison).
+    OpenSeries(usize, Mode, Vec<usize>),
     /// Affiche toutes les parties de la série, ou seulement les plus récentes.
     ToggleAllRuns,
     /// Demande confirmation avant de supprimer une partie (index dans l'historique).
@@ -111,7 +112,10 @@ pub enum Message {
     DeleteRun(usize),
     UndoDelete,
     SelectMode(Mode),
+    /// Choisit une zone seule ; la coche ou la décoche en mode « Combiner » ou avec Ctrl.
     SelectRegion(usize),
+    /// Active ou désactive le mode « Combiner » des zones.
+    Combine(bool),
     ToggleTimer,
     /// Active ou désactive la seconde chance des lieux ratés.
     ToggleSecondChance,
@@ -175,7 +179,12 @@ pub struct App {
     progress: Progress,
     settings: Settings,
     mode: Mode,
-    region: usize,
+    /// Zone choisie : une zone de l'atlas, ou plusieurs combinées.
+    zone: Zone,
+    /// Mode « Combiner » : un clic sur une zone la coche ou la décoche.
+    combine: bool,
+    /// Touches de modification enfoncées (Ctrl+clic sur une zone : la combiner).
+    modifiers: keyboard::Modifiers,
     screen: Screen,
     /// Toutes les parties de la série sont listées (sinon les plus récentes).
     all_runs: bool,
@@ -232,7 +241,7 @@ struct Game {
     /// Atlas joué (index dans `ATLASES`) et ses données.
     atlas: usize,
     world: &'static World,
-    region: usize,
+    zone: Zone,
     quiz: Quiz,
     projection: Projection,
     view: iced::Rectangle,
@@ -282,7 +291,7 @@ const CHOICES: usize = 6;
 struct Preview {
     atlas: usize,
     world: &'static World,
-    region: usize,
+    zone: Zone,
     projection: Projection,
     view: iced::Rectangle,
     /// Partie fictive dont les pays « à trouver » sont ceux de la zone.
@@ -297,16 +306,15 @@ struct Preview {
 }
 
 impl Preview {
-    fn new(atlas: usize, region: usize) -> Self {
+    fn new(atlas: usize, zone: Zone) -> Self {
         let world = &ATLASES[atlas];
-        let zone = &world.regions[region];
         let members = zone.members.clone();
         Self {
             atlas,
             world,
-            region,
             projection: Projection::new(world, zone.center),
             view: map::view_rect(zone.view, zone.center),
+            zone,
             quiz: Quiz::new(Mode::Free, world.countries.len(), members, Vec::new()),
             cache: Cache::new(),
             mastery: None,
@@ -382,10 +390,14 @@ impl App {
             settings,
             mode: Mode::Free,
             atlas: 0,
-            region: 0,
+            zone: ATLASES[0].zone(&[0]),
+            combine: false,
+            modifiers: keyboard::Modifiers::default(),
             screen: Screen::Home,
             all_runs: false,
-            thumbnails: (0..ATLASES.len()).map(|i| Preview::new(i, 0)).collect(),
+            thumbnails: (0..ATLASES.len())
+                .map(|i| Preview::new(i, ATLASES[i].zone(&[0])))
+                .collect(),
             deleted: None,
             confirm_delete: None,
             game: None,
@@ -394,7 +406,7 @@ impl App {
             menu: false,
             dialog: None,
             home_offset: 0.0,
-            preview: Preview::new(0, 0),
+            preview: Preview::new(0, ATLASES[0].zone(&[0])),
             show_mastery: true,
             voice: Voice {
                 commands: None,
@@ -441,7 +453,8 @@ impl App {
             .and_then(|id| ATLASES.iter().position(|a| a.info.id == id))
         {
             self.atlas = atlas;
-            self.preview = Preview::new(atlas, 0);
+            self.zone = ATLASES[atlas].zone(&[0]);
+            self.preview = Preview::new(atlas, self.zone.clone());
         }
         if let Some(lang) = demo.lang {
             self.lang = lang;
@@ -452,9 +465,14 @@ impl App {
         if let Some(mode) = demo.mode {
             self.mode = mode;
         }
-        if let Some(region) = demo.region.as_deref().and_then(|r| self.world().region(r)) {
-            self.region = region;
-            self.preview = Preview::new(self.atlas, region);
+        if let Some(zone) = demo
+            .region
+            .as_deref()
+            .and_then(|r| self.world().zone_by_id(r))
+        {
+            self.preview = Preview::new(self.atlas, zone.clone());
+            self.combine = zone.single().is_none();
+            self.zone = zone;
         }
         // Un quiz, une zone ou une progression demandés : page du quiz plutôt que l'accueil.
         if !demo.home && (demo.atlas.is_some() || demo.region.is_some() || demo.progress.is_some())
@@ -482,7 +500,7 @@ impl App {
                     .map(|&c| world.countries[c].code.clone())
                     .collect()
             };
-            let zone = &world.regions[self.region];
+            let zone = &self.zone;
             let id = &world.info.id;
             for (mode, region, n) in [
                 (Mode::Identify, 0, 3),
@@ -518,7 +536,7 @@ impl App {
             return self;
         }
         if let Some(query) = &demo.gallery {
-            let mut gallery = Gallery::new(self.atlas, self.region, self.lang);
+            let mut gallery = Gallery::new(self.atlas, self.zone.clone(), self.lang);
             gallery.search(query.clone());
             // Avec `bigflag`, le drapeau du premier pays de `answers` est montré en grand.
             if demo.big_flag {
@@ -528,7 +546,7 @@ impl App {
             return self;
         }
         if let Some(code) = &demo.explore {
-            let mut explorer = Explorer::new(self.atlas, self.region, self.lang, None);
+            let mut explorer = Explorer::new(self.atlas, self.zone.clone(), self.lang, None);
             if let Some(c) = explorer.find(code) {
                 explorer.on_map(MapEvent::Click(Some(c)));
             }
@@ -541,7 +559,7 @@ impl App {
         }
         let mut game = Game::new(
             self.atlas,
-            self.region,
+            self.zone.clone(),
             self.mode,
             self.time_limit(),
             self.lang,
@@ -558,7 +576,7 @@ impl App {
             .as_deref()
             .and_then(|code| self.world().countries.iter().position(|c| c.code == code))
         {
-            let members = self.world().regions[self.region].members.clone();
+            let members = self.zone.members.clone();
             let mut order: Vec<usize> = members.iter().copied().filter(|&c| c != first).collect();
             order.insert(0, first);
             game.quiz = Quiz::new(self.mode, self.world().countries.len(), members, order);
@@ -588,8 +606,7 @@ impl App {
             game.quiz.skip();
         }
         if let Some((lon, lat, zoom)) = demo.zoom {
-            let [x, y] =
-                geo_core::projection::project(lon, lat, self.world().regions[self.region].center);
+            let [x, y] = geo_core::projection::project(lon, lat, self.zone.center);
             game.camera = Camera {
                 center: iced::Point::new(x, y),
                 zoom,
@@ -634,8 +651,8 @@ impl App {
 
     /// Reconstruit l'aperçu si l'atlas ou la zone ont changé.
     fn refresh_preview(&mut self) {
-        if self.preview.atlas != self.atlas || self.preview.region != self.region {
-            self.preview = Preview::new(self.atlas, self.region);
+        if self.preview.atlas != self.atlas || self.preview.zone.id != self.zone.id {
+            self.preview = Preview::new(self.atlas, self.zone.clone());
         }
     }
 
@@ -670,20 +687,20 @@ impl App {
         match &self.game {
             Some(game) => format!(
                 "{} · {} — GeoLearner",
-                game.world.regions[game.region].name.get(self.lang),
+                game.zone.name.get(self.lang),
                 mode_title(game.quiz.mode(), &game.world.info, self.lang)
             ),
             None if self.gallery.is_some() => tr!(
                 self.lang,
                 "Drapeaux · {} — GeoLearner",
                 "Flags · {} — GeoLearner",
-                self.world().regions[self.region].name.get(self.lang)
+                self.zone.name.get(self.lang)
             ),
             None if self.explorer.is_some() => tr!(
                 self.lang,
                 "Explorer · {} — GeoLearner",
                 "Explore · {} — GeoLearner",
-                self.world().regions[self.region].name.get(self.lang)
+                self.zone.name.get(self.lang)
             ),
             None => "GeoLearner".into(),
         }
@@ -744,7 +761,7 @@ impl App {
             .iter()
             .map(|c| mastery.get(&c.code).map(|m| m.level))
             .collect();
-        let zone = &world.regions[self.preview.region];
+        let zone = &self.preview.zone;
         self.preview.has_mastery = zone.members.iter().any(|&c| levels[c].is_some());
         self.preview.mastery = (self.show_mastery && self.preview.has_mastery).then_some(levels);
         self.preview.mastery_key = Some(key);
@@ -757,7 +774,7 @@ impl App {
                 self.sync_preview();
                 self.explorer = Some(Explorer::new(
                     self.atlas,
-                    self.region,
+                    self.zone.clone(),
                     self.lang,
                     self.preview.mastery.clone(),
                 ));
@@ -815,7 +832,7 @@ impl App {
             Message::ImportProgress => return self.import_progress(),
             Message::ProgressPicked(bytes) => self.on_imported(bytes),
             Message::OpenGallery => {
-                self.gallery = Some(Gallery::new(self.atlas, self.region, self.lang));
+                self.gallery = Some(Gallery::new(self.atlas, self.zone.clone(), self.lang));
             }
             Message::CloseGallery => self.gallery = None,
             Message::GalleryQuery(query) => {
@@ -836,7 +853,7 @@ impl App {
             Message::OpenQuiz(atlas) => {
                 if atlas != self.atlas {
                     self.atlas = atlas;
-                    self.region = 0;
+                    self.zone = self.world().zone(&[0]);
                 }
                 // Le mode de l'étape conseillée (le premier si c'est « Découvrir »).
                 self.mode = match self.recommended_step() {
@@ -846,10 +863,11 @@ impl App {
                 self.open_quiz();
                 return operation::snap_to(HOME_SCROLL, operation::RelativeOffset::START);
             }
-            Message::OpenSeries(atlas, mode, region) => {
+            Message::OpenSeries(atlas, mode, regions) => {
                 self.atlas = atlas;
                 self.mode = mode;
-                self.region = region;
+                self.zone = self.world().zone(&regions);
+                self.combine = self.zone.single().is_none();
                 self.open_quiz();
                 return operation::snap_to(HOME_SCROLL, operation::RelativeOffset::START);
             }
@@ -874,9 +892,16 @@ impl App {
                 self.clear_run_actions();
             }
             Message::SelectRegion(region) => {
+                let world = self.world();
+                // Mode « Combiner » ou Ctrl+clic : cocher ou décocher la zone.
+                if (self.combine || self.modifiers.command()) && world.combinable(region) {
+                    self.zone = world.zone(&world.toggle_zone(&self.zone.regions, region));
+                    self.clear_run_actions();
+                    self.refresh_preview();
+                    return Task::none();
+                }
                 // Un groupe qui couvre tout le quiz (« Par numéro ») n'est qu'un menu :
                 // on choisit sa première zone.
-                let world = self.world();
                 let zone = &world.regions[region];
                 let region = match zone.kind {
                     RegionKind::Continent
@@ -890,7 +915,7 @@ impl App {
                     }
                     _ => region,
                 };
-                self.region = region;
+                self.zone = world.zone(&[region]);
                 self.clear_run_actions();
                 self.refresh_preview();
             }
@@ -898,9 +923,10 @@ impl App {
             Message::ToggleSecondChance => self.settings.toggle_second_chance(),
             Message::ToggleClickFirst => self.settings.toggle_click_first(),
             Message::ShowMastery(show) => self.show_mastery = show,
+            Message::Combine(on) => self.combine = on,
             Message::ByContinent(by_continent) => self.settings.set_by_continent(by_continent),
             Message::StepTimer(up) => {
-                let zone = &self.world().regions[self.region];
+                let zone = &self.zone;
                 self.settings.step_duration(
                     &self.world().info.id,
                     self.mode,
@@ -910,7 +936,7 @@ impl App {
                 );
             }
             Message::ResetTimer => {
-                let zone = &self.world().regions[self.region];
+                let zone = &self.zone;
                 self.settings
                     .reset_duration(&self.world().info.id, self.mode, &zone.id);
             }
@@ -920,7 +946,7 @@ impl App {
                 let mut review = None;
                 if let Some(game) = &self.game {
                     self.atlas = game.atlas;
-                    self.region = game.region;
+                    self.zone = game.zone.clone();
                     self.mode = game.quiz.mode();
                     if matches!(message, Message::Restart) {
                         review = game.review.clone();
@@ -934,8 +960,14 @@ impl App {
                 } else {
                     self.time_limit()
                 };
-                let mut game =
-                    Game::new(self.atlas, self.region, self.mode, limit, self.lang, review);
+                let mut game = Game::new(
+                    self.atlas,
+                    self.zone.clone(),
+                    self.mode,
+                    limit,
+                    self.lang,
+                    review,
+                );
                 game.quiz = game.quiz.with_second_chance(self.settings.second_chance);
                 game.click_first = game.quiz.mode() == Mode::Free && self.settings.click_first;
                 self.game = Some(game);
@@ -1089,6 +1121,9 @@ impl App {
                     }
                     _ => {}
                 }
+            }
+            Message::Key(keyboard::Event::ModifiersChanged(modifiers)) => {
+                self.modifiers = modifiers;
             }
             Message::Key(_) => {}
             #[cfg(debug_assertions)]
@@ -1517,7 +1552,7 @@ impl App {
         game.feedback = None;
         game.cache.clear();
         let quiz = &game.quiz;
-        let region = &game.world.regions[game.region];
+        let region = &game.zone;
         let session = Session {
             atlas: game.world.info.id.clone(),
             when: progress::now(),
@@ -1667,7 +1702,7 @@ impl App {
         if !self.progress.sessions.iter().any(|s| s.atlas == info.id) {
             return Step::Discover;
         }
-        let zone = &world.regions[self.region];
+        let zone = &self.zone;
         let modes = modes(info);
         let acquired = |mode: Mode| {
             let mastery = self.progress.mastery(&info.id, mode);
@@ -1780,43 +1815,63 @@ impl App {
         });
         let modes = Row::with_children(std::iter::once(discover).chain(steps)).spacing(12);
 
-        let selected = &self.world().regions[self.region];
-        let open_continent = match selected.kind {
-            RegionKind::Continent => Some(self.region),
-            RegionKind::Sub | RegionKind::Group => selected.parent,
-            RegionKind::World => None,
-        };
+        let selected = &self.zone;
+        let world = self.world();
+        let open_continent = world.open_continent(&selected.regions);
+        let combine = self.combine;
+        // En mode « Combiner », les zones de la sélection portent une coche (pas le continent
+        // seulement ouvert sur ses sous-zones).
         let pill = |index: usize, label: &str, on: bool| -> Element<'_, Message> {
-            button(text(label.to_owned()).size(14))
-                .padding([8, 16])
+            let checked = combine && selected.regions.contains(&index) && world.combinable(index);
+            let content: Element<'_, Message> = if checked {
+                row![
+                    icon(Icon::Check, 13.0, Color::WHITE),
+                    text(label.to_owned()).size(14)
+                ]
+                .spacing(6)
+                .align_y(Center)
+                .into()
+            } else {
+                text(label.to_owned()).size(14).into()
+            };
+            let padding = iced::Padding::from([8, 16]);
+            button(content)
+                .padding(if checked { padding.left(12) } else { padding })
                 .style(style::pill(on))
                 .on_press(Message::SelectRegion(index))
                 .into()
         };
         // Zone qui s'ouvre sur des sous-zones (« Métropole » et ses régions) : chevron.
         let has_subs = |index: usize| {
-            self.world()
+            world
                 .regions
                 .iter()
                 .any(|r| r.parent == Some(index) && !r.hidden)
         };
         let opening = |index: usize, label: &str, on: bool| -> Element<'_, Message> {
             let color = if on { Color::WHITE } else { style::MUTED };
-            button(
-                row![
-                    text(label.to_owned()).size(14),
-                    icon(Icon::Chevron, 12.0, color)
-                ]
-                .spacing(6)
-                .align_y(Center),
+            let checked = combine && selected.regions.contains(&index) && world.combinable(index);
+            let mut content = row![].spacing(6).align_y(Center);
+            if checked {
+                content = content.push(icon(Icon::Check, 13.0, Color::WHITE));
+            }
+            button(content.push(text(label.to_owned()).size(14)).push(icon(
+                Icon::Chevron,
+                12.0,
+                color,
+            )))
+            .padding(
+                iced::Padding::from([8, 16])
+                    .right(12)
+                    .left(if checked { 12 } else { 16 }),
             )
-            .padding(iced::Padding::from([8, 16]).right(12))
             .style(style::pill(on))
             .on_press(Message::SelectRegion(index))
             .into()
         };
+        let chosen = |i: usize| selected.regions.contains(&i);
         let top = Row::with_children(
-            self.world()
+            world
                 .regions
                 .iter()
                 .enumerate()
@@ -1824,7 +1879,7 @@ impl App {
                 .filter(|(_, r)| !r.hidden)
                 // Le continent ouvert reste marqué quand une de ses zones est choisie.
                 .map(|(i, r)| {
-                    let on = self.region == i || open_continent == Some(i);
+                    let on = chosen(i) || open_continent == Some(i);
                     if has_subs(i) {
                         opening(i, r.name.get(self.lang), on)
                     } else {
@@ -1834,20 +1889,57 @@ impl App {
         )
         .spacing(8)
         .wrap();
-        let mut zones = column![section_title(&tr!(self.lang, "Zone", "Area")), top].spacing(12);
+        // « Combiner » : cocher plusieurs zones du même niveau (Ctrl+clic pour une seule fois).
+        let combine_toggle = button(
+            row![
+                icon(
+                    Icon::Plus,
+                    13.0,
+                    if combine { Color::WHITE } else { style::MUTED }
+                ),
+                text(tr!(self.lang, "Combiner", "Combine")).size(13)
+            ]
+            .spacing(6)
+            .align_y(Center),
+        )
+        .padding([5, 12])
+        .style(style::pill(combine))
+        .on_press(Message::Combine(!combine));
+        let hint = if combine {
+            tr!(
+                self.lang,
+                "Cochez plusieurs zones du même niveau",
+                "Tick several areas of the same level"
+            )
+        } else {
+            tr!(self.lang, "ou Ctrl+clic", "or Ctrl+click")
+        };
+        let title = row![
+            container(section_title(&tr!(self.lang, "Zone", "Area"))).width(Fill),
+            text(hint).size(12).color(style::MUTED),
+            combine_toggle,
+        ]
+        .spacing(10)
+        .align_y(Center);
+        let mut zones = column![title, top].spacing(12);
         if let Some(continent) = open_continent {
-            let subs = self
-                .world()
+            let subs = world
                 .regions
                 .iter()
                 .enumerate()
                 .filter(|(_, r)| r.parent == Some(continent) && !r.hidden)
-                .map(|(i, r)| pill(i, r.name.get(self.lang), self.region == i));
+                .map(|(i, r)| pill(i, r.name.get(self.lang), chosen(i)));
             // « Toute la zone » ferait doublon si le groupe couvre tout le quiz (« Par numéro »).
-            let whole = self.world().regions[continent].members.len()
-                == self.world().regions[0].members.len();
+            let whole = !world.combinable(continent);
             let whole_zone = tr!(self.lang, "Toute la zone", "Whole area");
-            let all = (!whole).then(|| pill(continent, &whole_zone, self.region == continent));
+            // Pas de coche : c'est le continent entier, pas une zone de plus.
+            let all = (!whole).then(|| {
+                button(text(whole_zone.clone()).size(14))
+                    .padding([8, 16])
+                    .style(style::pill(selected.single() == Some(continent)))
+                    .on_press(Message::SelectRegion(continent))
+                    .into()
+            });
             if subs.clone().count() > 0 {
                 zones = zones.push(
                     container(
@@ -1943,7 +2035,7 @@ impl App {
 
     /// Réglage du minuteur pour le mode et la zone choisis.
     fn timer_setting(&self) -> Element<'_, Message> {
-        let zone = &self.world().regions[self.region];
+        let zone = &self.zone;
         let on = self.settings.timer;
         let fg = if on { Color::WHITE } else { style::TEXT };
         let mut setting = row![
@@ -2084,7 +2176,7 @@ impl App {
 
     /// Aperçu de la zone choisie : ses pays en bleu sur la carte.
     fn preview_card(&self) -> Element<'_, Message> {
-        let zone = &self.world().regions[self.region];
+        let zone = &self.zone;
         container(
             column![
                 row![
@@ -2263,7 +2355,7 @@ impl App {
 
     /// Durée du minuteur pour le mode et la zone choisis, s'il est activé.
     fn time_limit(&self) -> Option<Duration> {
-        let zone = &self.world().regions[self.region];
+        let zone = &self.zone;
         self.settings.timer.then(|| {
             Duration::from_secs(u64::from(self.settings.duration(
                 &self.world().info.id,
@@ -3280,14 +3372,13 @@ impl Game {
     /// Partie sur une zone ; `review` la limite à certains de ses lieux, cadrés de près.
     fn new(
         atlas: usize,
-        region: usize,
+        zone: Zone,
         mode: Mode,
         limit: Option<Duration>,
         lang: Lang,
         review: Option<Vec<usize>>,
     ) -> Self {
         let world = &ATLASES[atlas];
-        let zone = &world.regions[region];
         let members = review.clone().unwrap_or_else(|| zone.members.clone());
         let mut order = members.clone();
         fastrand::shuffle(&mut order);
@@ -3300,9 +3391,9 @@ impl Game {
             lang,
             atlas,
             world,
-            region,
             quiz: Quiz::new(mode, world.countries.len(), members, order),
             projection: Projection::new(world, zone.center),
+            zone,
             view,
             camera: Camera::fit(view),
             animation: None,
@@ -3470,7 +3561,7 @@ impl Game {
 
     /// Titre de la partie : la zone, précédée de « Révision » le cas échéant.
     fn title(&self, lang: Lang) -> String {
-        let zone = self.world.regions[self.region].name.get(lang);
+        let zone = self.zone.name.get(lang);
         match self.review {
             Some(_) => tr!(lang, "Révision · {zone}", "Review · {zone}"),
             None => zone.to_owned(),
@@ -3567,10 +3658,7 @@ impl Game {
         let Some(continent) = continent else {
             return overview;
         };
-        let area = map::view_rect(
-            self.world.regions[continent].view,
-            self.world.regions[self.region].center,
-        );
+        let area = map::view_rect(self.world.regions[continent].view, self.zone.center);
         // Inutile si la partie se joue déjà sur ce continent (ou une zone plus petite).
         if area.width >= self.view.width * 0.9 && area.height >= self.view.height * 0.9 {
             return overview;
@@ -3882,7 +3970,14 @@ mod tests {
     #[test]
     fn typed_wrong_answers_are_submitted_too() {
         let (mut app, _) = App::new();
-        let game = Game::new(0, 0, Mode::Identify, None, Lang::Fr, None);
+        let game = Game::new(
+            0,
+            ATLASES[0].zone(&[0]),
+            Mode::Identify,
+            None,
+            Lang::Fr,
+            None,
+        );
         let target = game.quiz.target().unwrap();
         let matcher = &app.matchers[0];
         let pick = |extendable: bool| {
@@ -3924,7 +4019,7 @@ mod tests {
     #[test]
     fn click_first_names_the_picked_place() {
         let (mut app, _) = App::new();
-        let mut game = Game::new(0, 0, Mode::Free, None, Lang::Fr, None);
+        let mut game = Game::new(0, ATLASES[0].zone(&[0]), Mode::Free, None, Lang::Fr, None);
         game.click_first = true;
         app.game = Some(game);
         let code = |c: &str| {
@@ -3965,10 +4060,10 @@ mod tests {
         let (mut app, _) = App::new();
         app.progress = Progress::default();
         app.atlas = 0;
-        app.region = ATLASES[0].region("europe").unwrap();
+        app.zone = ATLASES[0].zone_by_id("europe").unwrap();
         assert_eq!(app.recommended_step(), Step::Discover);
 
-        let zone = &ATLASES[0].regions[app.region];
+        let zone = app.zone.clone();
         let codes: Vec<String> = zone
             .members
             .iter()
@@ -4005,19 +4100,88 @@ mod tests {
         assert_eq!(app.recommended_step(), Step::Play(Mode::Identify));
     }
 
+    /// Ctrl+clic sur trois régions : la partie porte sur l'union de leurs départements et
+    /// s'enregistre dans la série de la combinaison, sans toucher à celle d'une région seule.
+    #[test]
+    fn combined_regions_make_their_own_series() {
+        let (mut app, _) = App::new();
+        app.progress = Progress::default();
+        let atlas = ATLASES
+            .iter()
+            .position(|a| a.info.id == "fr-departements")
+            .unwrap();
+        let _ = app.update(Message::OpenQuiz(atlas));
+        let world = app.world();
+        let region = |id: &str| world.region(id).unwrap();
+        let _ = app.update(Message::SelectRegion(region("occ")));
+        let _ = app.update(Message::Key(keyboard::Event::ModifiersChanged(
+            keyboard::Modifiers::CTRL,
+        )));
+        let _ = app.update(Message::SelectRegion(region("pac")));
+        let _ = app.update(Message::SelectRegion(region("naq")));
+        let _ = app.update(Message::Key(keyboard::Event::ModifiersChanged(
+            keyboard::Modifiers::empty(),
+        )));
+        assert_eq!(app.zone.id, "naq+occ+pac");
+        let count = ["occ", "pac", "naq"]
+            .iter()
+            .map(|id| world.regions[region(id)].members.len())
+            .sum::<usize>();
+        assert_eq!(app.zone.members.len(), count);
+        assert_eq!(app.preview.zone.id, app.zone.id, "aperçu à jour");
+        // Sans Ctrl ni « Combiner », un clic revient à une seule région.
+        let _ = app.update(Message::SelectRegion(region("bre")));
+        assert_eq!(app.zone.id, "bre");
+        // « Combiner » : les clics cochent ; le dernier clic ne vide jamais la sélection.
+        let _ = app.update(Message::Combine(true));
+        let _ = app.update(Message::SelectRegion(region("occ")));
+        let _ = app.update(Message::SelectRegion(region("bre")));
+        let _ = app.update(Message::SelectRegion(region("occ")));
+        assert_eq!(app.zone.id, "occ");
+
+        let _ = app.update(Message::SelectRegion(region("naq")));
+        let _ = app.update(Message::SelectRegion(region("pac")));
+        let _ = app.update(Message::SelectMode(Mode::Free));
+        let _ = app.update(Message::Start);
+        let game = app.game.as_mut().unwrap();
+        assert_eq!(game.quiz.total(), count);
+        for c in game.zone.members.clone() {
+            let outcome = game.quiz.submit(c);
+            game.apply(outcome);
+        }
+        app.check_finished();
+        let session = app.progress.sessions.last().unwrap();
+        assert_eq!(session.region, "naq+occ+pac");
+        assert_eq!(
+            app.progress
+                .runs("fr-departements", Mode::Free, "naq+occ+pac")
+                .len(),
+            1
+        );
+        assert!(
+            app.progress
+                .runs("fr-departements", Mode::Free, "occ")
+                .is_empty()
+        );
+        // L'étape conseillée se calcule sur les lieux de la combinaison.
+        assert_ne!(app.recommended_step(), Step::Discover);
+    }
+
     /// Durée de construction de l'aperçu (refait à chaque changement de zone).
     #[test]
     #[ignore]
     fn preview_build_time() {
         for region in ["monde", "europe", "oceanie"] {
             let start = Instant::now();
-            let _ = Preview::new(0, ATLASES[0].region(region).unwrap());
+            let _ = Preview::new(0, ATLASES[0].zone_by_id(region).unwrap());
             println!("{region} : {:?}", start.elapsed());
         }
         // Miniatures de l'accueil, construites au démarrage.
         let _ = &*ATLASES;
         let start = Instant::now();
-        let _: Vec<Preview> = (0..ATLASES.len()).map(|i| Preview::new(i, 0)).collect();
+        let _: Vec<Preview> = (0..ATLASES.len())
+            .map(|i| Preview::new(i, ATLASES[i].zone(&[0])))
+            .collect();
         println!("miniatures : {:?}", start.elapsed());
     }
 }

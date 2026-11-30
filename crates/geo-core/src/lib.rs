@@ -7,12 +7,14 @@ pub mod normalize;
 pub mod projection;
 pub mod quiz;
 pub mod world;
+pub mod zone;
 
 pub use flag::{Flag, Layer};
 pub use matcher::Matcher;
 pub use normalize::normalize;
 pub use quiz::{Answer, Mark, Mode, Outcome, Quiz};
 pub use world::{Country, Info, Inset, Lang, Region, RegionKind, Shape, Territory, Text, World};
+pub use zone::Zone;
 
 #[cfg(test)]
 mod testing {

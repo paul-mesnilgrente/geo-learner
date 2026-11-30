@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use geo_core::{Mode, Quiz, RegionKind, World};
+use geo_core::{Mode, Quiz, RegionKind, World, Zone};
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::canvas::Cache;
 use iced::widget::{
@@ -30,7 +30,7 @@ const ANCHORS: [&str; 10] = ["01", "10", "21", "30", "40", "50", "60", "70", "80
 pub struct Explorer {
     lang: Lang,
     world: &'static World,
-    region: usize,
+    zone: Zone,
     projection: Projection,
     view: Rectangle,
     camera: Camera,
@@ -59,19 +59,12 @@ struct Flight {
 }
 
 impl Explorer {
-    pub fn new(
-        atlas: usize,
-        region: usize,
-        lang: Lang,
-        mastery: Option<Vec<Option<Level>>>,
-    ) -> Self {
+    pub fn new(atlas: usize, zone: Zone, lang: Lang, mastery: Option<Vec<Option<Level>>>) -> Self {
         let world = &ATLASES[atlas];
-        let zone = &world.regions[region];
         let view = map::view_rect(zone.view, zone.center);
         Self {
             lang,
             world,
-            region,
             projection: Projection::new(world, zone.center),
             view,
             camera: Camera::fit(view),
@@ -99,6 +92,7 @@ impl Explorer {
                 })
                 .collect(),
             show_anchors: true,
+            zone,
         }
     }
 
@@ -229,7 +223,7 @@ impl Explorer {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        let zone = &self.world.regions[self.region];
+        let zone = &self.zone;
         let info = &self.world.info;
         let top = container(
             row![
@@ -409,7 +403,7 @@ impl Explorer {
     }
 
     fn panel(&self) -> Element<'_, Message> {
-        let zone = &self.world.regions[self.region];
+        let zone = &self.zone;
         let mut body = Column::new().spacing(16);
         body = body.push(
             text(tr!(
@@ -472,7 +466,10 @@ impl Explorer {
         // Groupes dans l'ordre de l'atlas ; lieux par numéro s'ils en ont, sinon par nom.
         let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
         for &c in &zone.members {
-            let g = self.group_of(c);
+            let g = self
+                .world
+                .part_of(zone, c)
+                .unwrap_or_else(|| self.group_of(c));
             match groups.iter_mut().find(|(id, _)| *id == g) {
                 Some((_, list)) => list.push(c),
                 None => groups.push((g, vec![c])),
@@ -486,10 +483,15 @@ impl Explorer {
             .is_some_and(|c| crate::number_of(c).is_some());
         // Une seule liste pour une petite zone, ou une dizaine (dans l'ordre des numéros).
         let single = groups.len() == 1
-            || matches!(zone.kind, RegionKind::Sub | RegionKind::Group)
-            || groups.iter().all(|(g, _)| *g == self.region);
+            || zone.single().is_some_and(|r| {
+                matches!(
+                    self.world.regions[r].kind,
+                    RegionKind::Sub | RegionKind::Group
+                )
+            })
+            || groups.iter().all(|(g, _)| zone.single() == Some(*g));
         if single {
-            groups = vec![(self.region, zone.members.clone())];
+            groups = vec![(zone.regions[0], zone.members.clone())];
         }
         for (g, mut list) in groups {
             if !numbered {

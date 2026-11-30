@@ -23,6 +23,8 @@ pub enum Icon {
     Close,
     /// Chevron vers le bas : la zone s'ouvre sur des sous-zones.
     Chevron,
+    /// Zone cochée (mode « Combiner »).
+    Check,
     /// Point d'interrogation cerclé : le menu d'aide.
     Help,
     /// « i » cerclé : à propos.
@@ -96,6 +98,11 @@ impl<Message> canvas::Program<Message> for Program {
                 b.move_to(p(6.0, 9.0));
                 b.line_to(p(12.0, 15.0));
                 b.line_to(p(18.0, 9.0));
+            }
+            Icon::Check => {
+                b.move_to(p(5.0, 12.5));
+                b.line_to(p(10.0, 17.5));
+                b.line_to(p(19.0, 7.0));
             }
             Icon::Minus => {
                 b.move_to(p(5.0, 12.0));

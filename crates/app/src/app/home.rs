@@ -218,7 +218,8 @@ impl App {
                 continue;
             };
             let atlas = &ATLASES[index];
-            let Some(region) = atlas.region(&session.region) else {
+            // Une zone, ou une combinaison (« occitanie+paca ») ; une zone disparue est ignorée.
+            let Some(zone) = atlas.zone_by_id(&session.region) else {
                 continue;
             };
             empty = false;
@@ -229,7 +230,7 @@ impl App {
                     .style(style::dot(score_color(session.score))),
                 column![
                     text({
-                        let zone = atlas.regions[region].name.get(self.lang);
+                        let zone = zone.name.get(self.lang);
                         if session.review {
                             tr!(self.lang, "Révision · {zone}", "Review · {zone}")
                         } else {
@@ -263,7 +264,11 @@ impl App {
                     .padding([6, 8])
                     .width(Fill)
                     .style(style::ghost)
-                    .on_press(Message::OpenSeries(index, session.mode, region)),
+                    .on_press(Message::OpenSeries(
+                        index,
+                        session.mode,
+                        zone.regions.clone(),
+                    )),
             );
         }
         if empty {
