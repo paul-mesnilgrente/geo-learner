@@ -1,3 +1,6 @@
 /target
 /.cache
 .flatpak-builder/
+
+# Documents de travail des sessions Claude (conceptions, plans) : restent en local.
+/docs/superpowers/
