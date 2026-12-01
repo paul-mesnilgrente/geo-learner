@@ -143,6 +143,13 @@ def main():
     STORE.mkdir(parents=True, exist_ok=True)
     # Logos du paquet MSIX (tailles exactes attendues à l'échelle 100 %).
     png(master, 44, STORE / "Square44x44Logo.png")
+    # Barre des tâches, menu Démarrer, liste des applications : sans ces variantes « unplated »,
+    # Windows pose l'icône sur un carré de la couleur d'accentuation. « lightunplated » sert à la
+    # barre des tâches en thème clair ; l'icône (halo blanc) convient aux deux. Elles ne sont
+    # trouvées que via le resources.pri du paquet (scripts/package-msix.ps1).
+    for size in (16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 256):
+        for form in ("unplated", "lightunplated"):
+            png(master, size, STORE / f"Square44x44Logo.targetsize-{size}_altform-{form}.png")
     png(master, 150, STORE / "Square150x150Logo.png")
     png(master, 150, STORE / "Wide310x150Logo.png", width=310)
     png(master, 50, STORE / "StoreLogo.png")

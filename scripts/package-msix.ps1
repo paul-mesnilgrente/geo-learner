@@ -40,6 +40,17 @@ $makeappx = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\ma
     Sort-Object FullName -Descending | Select-Object -First 1
 if (-not $makeappx) { throw "makeappx.exe introuvable : installer le SDK Windows" }
 
+# Index des ressources (resources.pri) : sans lui, Windows ignore les variantes qualifiées des
+# logos (Square44x44Logo.targetsize-*_altform-unplated.png) et pose l'icône de la barre des
+# tâches sur un carré de couleur.
+$makepri = Join-Path $makeappx.DirectoryName "makepri.exe"
+if (-not (Test-Path $makepri)) { throw "makepri.exe introuvable à côté de makeappx.exe" }
+$priconfig = "$out/priconfig.xml"
+& $makepri createconfig /cf $priconfig /dq fr-FR /pv 10.0.0 /o
+if ($LASTEXITCODE -ne 0) { throw "makepri createconfig a échoué" }
+& $makepri new /pr $layout /cf $priconfig /mn "$layout/AppxManifest.xml" /of "$layout/resources.pri" /o
+if ($LASTEXITCODE -ne 0) { throw "makepri new a échoué" }
+
 $package = "$out/GeoLearner_${version}_x64.msix"
 & $makeappx.FullName pack /o /d $layout /p $package
 if ($LASTEXITCODE -ne 0) { throw "makeappx a échoué" }
